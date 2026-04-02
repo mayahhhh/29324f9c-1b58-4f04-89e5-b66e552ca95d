@@ -67,6 +67,20 @@ Actions specify what your automation does when its trigger criteria are met. Cur
 ![Configuring an action for an automation in Prefect Cloud.](/v3/img/ui/automations-action.png)
 
 
+#### `change-flow-run-state` parameters
+
+The `change-flow-run-state` action accepts the following parameters:
+
+| Parameter | Type | Required | Description |
+| --------- | ---- | -------- | ----------- |
+| `state` | `StateType` | Yes | The target state type (e.g. `CRASHED`, `CANCELLED`) |
+| `name` | `str` | No | An optional name for the new state |
+| `message` | `str` | No | An optional message to associate with the state change |
+| `force` | `bool` | No | If `True`, bypass orchestration rules and force the state transition (default: `False`) |
+
+Set `force=True` when you need to transition a flow run into a state that would normally be blocked by
+orchestration rules—for example, marking a run as `CRASHED` regardless of its current state.
+
 ### Selected and inferred action targets
 
 Some actions require you to either select the target of the action, or specify that the target of the action should be
@@ -116,6 +130,13 @@ You can access properties of the underlying flow run objects including:
 In addition to its native properties, each object includes an `id` along with `created` and `updated` timestamps.
 
 The `flow_run|ui_url` token returns the URL to view the flow run in the UI.
+
+The `flow_run_id` filter extracts a flow run UUID from a resource ID string such as `prefect.flow-run.<uuid>`.
+This is useful when working with event resource IDs in templates:
+
+```
+Flow run ID: {{ event.resource["prefect.resource.id"] | flow_run_id }}
+```
 
 Here's an example relevant to a flow run state-based notification:
 

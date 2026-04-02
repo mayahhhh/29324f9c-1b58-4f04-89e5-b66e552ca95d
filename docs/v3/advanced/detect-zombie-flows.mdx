@@ -48,6 +48,7 @@ my_automation = Automation(
         ChangeFlowRunState(
             state=StateType.CRASHED,
             message="Flow run marked as crashed due to missing heartbeats.",
+            force=True,
         )
     ],
 )
