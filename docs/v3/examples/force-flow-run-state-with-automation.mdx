@@ -1,0 +1,165 @@
+---
+title: Force-reset stuck flow runs with automations
+description: Use ChangeFlowRunState with force=True and the flow_run_id Jinja filter to automatically recover zombie flow runs.
+icon: rotate
+keywords: ["automations", "events", "zombie-flows", "state-management", "jinja"]
+---
+
+When infrastructure crashes mid-run—a container eviction, a VM restart, an OOM kill—flow
+runs can get stuck in `Running` forever. Prefect's [heartbeat-based zombie detection](/v3/advanced/detect-zombie-flows)
+catches these, but the default `ChangeFlowRunState` action may fail if the flow run's
+current state doesn't allow a direct transition to `Crashed`.
+
+The `force=True` parameter bypasses orchestration rules and guarantees the transition
+succeeds. Combined with the `flow_run_id` Jinja filter in your notification template,
+you can surface the exact flow run UUID for downstream tooling—PagerDuty, Slack, a
+remediation script—without any string parsing.
+
+## What you'll build
+
+An automation that:
+
+1. Detects flow runs that stop emitting heartbeats within 90 seconds
+2. **Force**-transitions them to `Crashed` (bypasses any orchestration rule that would
+   otherwise block the state change)
+3. Sends a Slack notification containing the raw flow run UUID, extracted with the
+   `flow_run_id` Jinja filter, so on-call engineers can link directly to logs or
+   trigger a remediation flow
+
+## Setup
+
+```bash
+uv add prefect
+```
+
+Enable heartbeat events by setting the environment variable before starting your worker:
+
+```bash
+export PREFECT_RUNNER_HEARTBEAT_FREQUENCY=30
+```
+
+## Define the automation
+
+```python
+from datetime import timedelta
+
+from prefect.automations import Automation
+from prefect.blocks.notifications import SlackWebhook
+from prefect.client.schemas.objects import StateType
+from prefect.events.actions import ChangeFlowRunState, SendNotification
+from prefect.events.schemas.automations import EventTrigger, Posture
+from prefect.events.schemas.events import ResourceSpecification
+
+```
+
+### Trigger: proactive heartbeat monitoring
+
+The trigger fires when a flow run emits a heartbeat but then goes silent—no further
+heartbeat or terminal-state event arrives within `within` seconds.
+
+```python
+zombie_trigger = EventTrigger(
+    # Fire after a heartbeat is seen …
+    after={"prefect.flow-run.heartbeat"},
+    # … if none of these events follow within the window
+    expect={
+        "prefect.flow-run.heartbeat",
+        "prefect.flow-run.Completed",
+        "prefect.flow-run.Failed",
+        "prefect.flow-run.Cancelled",
+        "prefect.flow-run.Crashed",
+    },
+    match=ResourceSpecification({"prefect.resource.id": ["prefect.flow-run.*"]}),
+    for_each={"prefect.resource.id"},
+    posture=Posture.Proactive,
+    threshold=1,
+    within=timedelta(seconds=90),
+)
+
+```
+
+### Actions: force crash + notify
+
+Two actions fire in sequence when the trigger trips.
+
+**Action 1** — force the state change.  Without `force=True`, Prefect's orchestration
+rules might reject a `Running → Crashed` transition if the flow run holds a concurrency
+slot or has other guards in place.  `force=True` cuts through all of that.
+
+```python
+force_crash_action = ChangeFlowRunState(
+    state=StateType.CRASHED,
+    message="Flow run force-crashed: no heartbeat received within 90 seconds.",
+    force=True,
+)
+
+```
+
+**Action 2** — notify via Slack.  The `flow_run_id` Jinja filter extracts a bare UUID
+from the triggering event's resource ID (e.g. `prefect.flow-run/abc123-…`), so the
+message can include a deep link without any custom string manipulation.
+
+```python
+notify_action = SendNotification(
+    block_document_id="{{ prefect_block('slack-webhook/oncall-alerts').id }}",
+    subject="Zombie flow run detected",
+    body=(
+        "Flow run *{{ flow_run.name }}* stopped heartbeating and was force-crashed.\n"
+        "Flow: `{{ flow.name }}`\n"
+        "Flow run ID: `{{ event.resource['prefect.resource.id'] | flow_run_id }}`\n"
+        "UI link: {{ flow_run | ui_url }}"
+    ),
+)
+
+```
+
+<Note>
+`flow_run_id` returns `None` when no UUID is found, so guard with Jinja's `default`
+filter if the filter might be applied to non-flow-run resource IDs:
+`{{ some_text | flow_run_id | default('unknown') }}`.
+</Note>
+
+### Assemble and register
+
+```python
+zombie_automation = Automation(
+    name="Force-crash zombie flow runs",
+    description=(
+        "Detects flow runs that stop emitting heartbeats and force-crashes them "
+        "to free concurrency slots and surface failures immediately."
+    ),
+    trigger=zombie_trigger,
+    actions=[force_crash_action, notify_action],
+)
+
+if __name__ == "__main__":
+    zombie_automation.apply()
+    print("Automation registered.")
+
+```
+
+## How it works end-to-end
+
+1. A flow run starts and emits `prefect.flow-run.heartbeat` every 30 seconds.
+2. Infrastructure dies — heartbeats stop.
+3. After 90 seconds with no heartbeat or terminal event, the automation fires.
+4. `ChangeFlowRunState(state=CRASHED, force=True)` transitions the run regardless
+   of its current orchestration state, releasing any concurrency slots it held.
+5. Slack receives a message with the flow run name, UUID, and a direct UI link.
+
+## Adjusting sensitivity
+
+| Setting | Effect |
+| ------- | ------ |
+| `PREFECT_RUNNER_HEARTBEAT_FREQUENCY=30` | Heartbeat interval in seconds (minimum 30) |
+| `within=timedelta(seconds=90)` | How long to wait before declaring a zombie (≥ 3 × heartbeat frequency) |
+| `threshold=1` | Number of missed expected events before firing |
+
+Increase `within` for flows that legitimately pause (e.g. waiting on external data)
+to avoid false positives.
+
+## Related docs
+
+- [Detect zombie flows](/v3/advanced/detect-zombie-flows) — Enable heartbeats and full automation setup
+- [Automations](/v3/concepts/automations) — Triggers, actions, and Jinja templating reference
+- [Global Concurrency Limits](/v3/develop/global-concurrency-limits) — Concurrency slots that `force=True` releases
